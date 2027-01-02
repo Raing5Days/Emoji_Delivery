@@ -21,3 +21,6 @@ func PasteToWindow(_ uintptr, _ time.Duration) error { return nil }
 
 // SendCtrlV is a no-op outside Windows.
 func SendCtrlV() error { return nil }
+
+// ActivateWindow is a no-op outside Windows.
+func ActivateWindow(_ uintptr) bool { return false }

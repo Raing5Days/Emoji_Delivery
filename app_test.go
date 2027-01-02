@@ -306,7 +306,12 @@ func TestIMImportDialogFromWeChatDatAndNTQQ(t *testing.T) {
 	}
 
 	studio := app.Surface("id:studio-root")
-	studio.WaitFor("id:im-import-btn", 2*time.Second)
+	studio.WaitFor("id:studio-import-btn", 2*time.Second)
+	if studio.Exists("id:im-import-btn") {
+		t.Fatal("expected QQ/微信 import to be tucked inside studio-import-btn secondary menu rather than top bar")
+	}
+	studio.Press("id:studio-import-btn")
+	studio.WaitFor("id:im-import-btn", time.Second)
 	studio.Press("id:im-import-btn")
 	studio.WaitFor("id:im-import-dialog", time.Second)
 
@@ -494,4 +499,108 @@ func TestVirtualizedGalleryMountsOnlyVisibleRowsForLargeLibrary(t *testing.T) {
 		t.Fatalf("expected virtualized gallery to mount only viewport cards (1..60 out of 240), got %d", len(mountedCopyBtns))
 	}
 	t.Logf("Virtualized gallery mounted %d / 240 sticker cards in 1080x720 viewport", len(mountedCopyBtns))
+}
+
+func TestLRUAndAddedTimeAscDescSortingInDrawerAndStudio(t *testing.T) {
+	app := startDesktopApp(t)
+	studio := app.Surface("id:studio-root")
+	studio.WaitFor("id:studio-grid", 2*time.Second)
+
+	// Disable auto-hide on drawer send so we can observe live LRU reordering inside the open drawer.
+	studio.Press("id:top-settings-btn")
+	studio.WaitFor("id:settings-dialog", time.Second)
+	studio.Press("id:hide-on-send-switch")
+	studio.Press("id:close-settings-btn")
+	studio.WaitForGone("id:settings-dialog", time.Second)
+
+	app.HotKey("alt+e")
+	drawer := app.Surface("id:drawer-root")
+	drawer.WaitFor("id:drawer-grid", 2*time.Second)
+
+	// 1. Switch Drawer sort to Added Time Ascending (最早加入 / 时间正序): starter sample 0 ('摸鱼收到') must precede '代码能跑就行'.
+	drawer.Press("id:drawer-sort-menu")
+	drawer.WaitFor("id:drawer-sort-added-asc", time.Second)
+	drawer.Press("id:drawer-sort-added-asc")
+	app.Settle()
+
+	ascFirstY := drawer.Find("id:drawer-grid >> label:摸鱼收到").Bounds().Origin.Y
+	ascFirstX := drawer.Find("id:drawer-grid >> label:摸鱼收到").Bounds().Origin.X
+	ascLastY := drawer.Find("id:drawer-grid >> label:代码能跑就行").Bounds().Origin.Y
+	if ascFirstY > ascLastY || (ascFirstY == ascLastY && ascFirstX >= drawer.Find("id:drawer-grid >> label:代码能跑就行").Bounds().Origin.X) {
+		t.Fatalf("expected '摸鱼收到' before '代码能跑就行' in AddedAsc, got (%v,%v) vs (%v)",
+			ascFirstX, ascFirstY, drawer.Find("id:drawer-grid >> label:代码能跑就行").Bounds())
+	}
+
+	// 2. Switch Drawer sort to Added Time Descending (最新加入 / 时间逆序): '代码能跑就行' must now precede '摸鱼收到'.
+	drawer.Press("id:drawer-sort-menu")
+	drawer.WaitFor("id:drawer-sort-added-desc", time.Second)
+	drawer.Press("id:drawer-sort-added-desc")
+	app.Settle()
+
+	descCode := drawer.Find("id:drawer-grid >> label:代码能跑就行").Bounds()
+	descMoyu := drawer.Find("id:drawer-grid >> label:摸鱼收到").Bounds()
+	if descCode.Origin.Y > descMoyu.Origin.Y || (descCode.Origin.Y == descMoyu.Origin.Y && descCode.Origin.X >= descMoyu.Origin.X) {
+		t.Fatalf("expected '代码能跑就行' before '摸鱼收到' in AddedDesc, got code=%+v moyu=%+v", descCode, descMoyu)
+	}
+
+	// 3. Switch Drawer sort to LRU (常用优先): use '摸鱼收到', then use '飞书秒回点赞'; '飞书秒回点赞' must become #1, '摸鱼收到' #2!
+	drawer.Press("id:drawer-sort-menu")
+	drawer.WaitFor("id:drawer-sort-lru", time.Second)
+	drawer.Press("id:drawer-sort-lru")
+	app.Settle()
+
+	drawer.Press("id:drawer-grid >> label:摸鱼收到")
+	app.Settle()
+	drawer.Press("id:drawer-grid >> label:飞书秒回点赞")
+	app.Settle()
+
+	feishuBox := drawer.Find("id:drawer-grid >> label:飞书秒回点赞").Bounds()
+	moyuBox := drawer.Find("id:drawer-grid >> label:摸鱼收到").Bounds()
+	codeBox := drawer.Find("id:drawer-grid >> label:代码能跑就行").Bounds()
+	if !(feishuBox.Origin.Y == moyuBox.Origin.Y && feishuBox.Origin.X < moyuBox.Origin.X && moyuBox.Origin.X < codeBox.Origin.X) {
+		t.Fatalf("expected LRU row order [飞书秒回点赞, 摸鱼收到, 代码能跑就行], got feishu=%+v moyu=%+v code=%+v",
+			feishuBox, moyuBox, codeBox)
+	}
+
+	// 4. Verify Studio gallery also supports switching between LRU, AddedAsc, and AddedDesc.
+	studio.Press("id:studio-sort-menu")
+	studio.WaitFor("id:studio-sort-added-asc", time.Second)
+	studio.Press("id:studio-sort-added-asc")
+	app.Settle()
+	sMoyu := studio.Find("id:studio-grid >> label:摸鱼收到").Bounds()
+	sCode := studio.Find("id:studio-grid >> label:代码能跑就行").Bounds()
+	if sMoyu.Origin.Y > sCode.Origin.Y || (sMoyu.Origin.Y == sCode.Origin.Y && sMoyu.Origin.X >= sCode.Origin.X) {
+		t.Fatalf("expected Studio AddedAsc to place '摸鱼收到' before '代码能跑就行', got moyu=%+v code=%+v", sMoyu, sCode)
+	}
+}
+
+func TestDrawerOpenStudioDismissesDrawerAndBringsStudioFront(t *testing.T) {
+	app := startDesktopApp(t)
+	studio := app.Surface("id:studio-root")
+	studio.WaitFor("id:studio-grid", 2*time.Second)
+
+	// Summon floating drawer via global hotkey.
+	app.HotKey("alt+e")
+	drawer := app.Surface("id:drawer-root")
+	drawer.WaitFor("id:drawer-card", 2*time.Second)
+
+	// Click the 3rd header button ('打开主窗口'); drawer must immediately dismiss so the UI isn't cluttered.
+	drawer.Press("id:drawer-open-studio")
+	app.Settle()
+	if drawer.Exists("id:drawer-card") {
+		t.Fatal("expected floating drawer-card to dismiss immediately when opening main Studio window")
+	}
+
+	// Re-summon drawer and trigger '从 QQ / 微信导入...' from drawer's '+' import menu;
+	// drawer must also dismiss while Studio opens the IM Import dialog cleanly.
+	app.HotKey("alt+e")
+	drawer.WaitFor("id:drawer-card", 2*time.Second)
+	drawer.Press("id:drawer-import-btn")
+	drawer.WaitFor("id:drawer-import-im-item", time.Second)
+	drawer.Press("id:drawer-import-im-item")
+	app.Settle()
+	if drawer.Exists("id:drawer-card") {
+		t.Fatal("expected floating drawer-card to dismiss when escalating to Studio's QQ/WeChat importer")
+	}
+	studio.WaitFor("id:im-import-dialog", time.Second)
 }

@@ -42,7 +42,7 @@ func (s *appState) renderDrawer(cx *core.Scope) core.Node {
 		if !s.isDrawerVisible() {
 			return nil
 		}
-		return library.Filter(s.items.Get(), s.currentDrawerCat(), "")
+		return library.FilterSorted(s.items.Get(), s.currentDrawerCat(), "", s.currentDrawerSort())
 	}, func(_, _ []library.Sticker) bool { return false })
 
 	return core.View{
@@ -149,16 +149,47 @@ func (s *appState) renderDrawer(cx *core.Scope) core.Node {
 											},
 										},
 									},
-									ui.IconButton{
-										TestID:  "drawer-import-btn",
-										Icon:    lucide.Plus,
-										Size:    26,
-										Label:   "导入表情",
-										OnPress: func() { s.pickAndImportFiles(cx) },
+									core.View{
+										Desktop: core.DesktopViewProps{WindowDrag: core.WindowDragOff},
+										Style:   core.Style{FlexShrink: core.NoShrink},
+										Children: []core.Node{
+											ui.Menu{
+												TestID:    "drawer-import-btn",
+												Label:     "导入表情",
+												Placement: core.PlaceBottom,
+												Align:     core.AlignEnd,
+												Trigger: ui.Button{
+													Icon:     lucide.Plus,
+													Variant:  ui.ButtonGhost,
+													Side:     26,
+													IconSize: 15,
+													Style:    core.Style{Width: core.Pt(26), Height: core.Pt(26)},
+												},
+												Children: []core.Node{
+													ui.MenuItem{
+														TestID:   "drawer-import-local-item",
+														Text:     "选择本地图片 / GIF...",
+														Icon:     lucide.FilePlus,
+														Disabled: func() bool { return s.busy != nil && s.busy.Get() },
+														OnSelect: func() { s.pickAndImportFiles(cx) },
+													},
+													ui.MenuItem{
+														TestID:   "drawer-import-im-item",
+														Text:     "从 QQ / 微信导入...",
+														Icon:     lucide.FolderOpen,
+														Disabled: func() bool { return s.busy != nil && s.busy.Get() },
+														OnSelect: func() {
+															s.openStudio()
+															s.openIMImportDialog()
+														},
+													},
+												},
+											},
+										},
 									},
 									ui.IconButton{
 										TestID:  "drawer-open-studio",
-										Icon:    lucide.SlidersHorizontal,
+										Icon:    lucide.Maximize2,
 										Size:    26,
 										Label:   "打开主窗口",
 										OnPress: s.openStudio,
@@ -174,14 +205,19 @@ func (s *appState) renderDrawer(cx *core.Scope) core.Node {
 							},
 							gildedTrimLine(cx),
 
-							// Horizontal category filter pills (independent from Studio category)
+							// Horizontal category filter pills + pinned right Sort selector
 							core.View{
-								Style: core.Style{Padding: core.Edges{Top: 8, Left: 12, Right: 12}},
+								Style: core.Style{
+									Direction:  core.Row,
+									AlignItems: core.AlignCenter,
+									Gap:        6,
+									Padding:    core.Edges{Top: 8, Left: 12, Right: 12},
+								},
 								Children: []core.Node{
 									core.Scroll{
 										Horizontal:    true,
 										HideIndicator: true,
-										NoShrink:      true,
+										Style:         core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)},
 										Children: []core.Node{
 											core.Dynamic(func(cx *core.Scope) core.Node {
 												pills := []struct{ id, label string }{
@@ -209,6 +245,11 @@ func (s *appState) renderDrawer(cx *core.Scope) core.Node {
 											}),
 										},
 									},
+									core.View{
+										Style:     core.Style{Width: core.Pt(1), Height: core.Pt(14), FlexShrink: core.NoShrink},
+										StyleFunc: func() core.Style { return core.Style{Background: tokensOf(cx).Hairline} },
+									},
+									s.renderDrawerSortMenu(cx),
 								},
 							},
 
@@ -276,6 +317,123 @@ func (s *appState) renderDrawer(cx *core.Scope) core.Node {
 					}
 				},
 			},
+		},
+	}
+}
+
+func sortModeCompactLabel(m library.SortMode) string {
+	switch library.NormalizeSortMode(m) {
+	case library.SortAddedDesc:
+		return "最新"
+	case library.SortAddedAsc:
+		return "最早"
+	default:
+		return "LRU"
+	}
+}
+
+func sortModeFullLabel(m library.SortMode) string {
+	switch library.NormalizeSortMode(m) {
+	case library.SortAddedDesc:
+		return "最新加入"
+	case library.SortAddedAsc:
+		return "最早加入"
+	default:
+		return "常用优先 (LRU)"
+	}
+}
+
+func sortModeSVG(m library.SortMode) *core.SVG {
+	switch library.NormalizeSortMode(m) {
+	case library.SortAddedDesc:
+		return lucide.ArrowDownWideNarrow()
+	case library.SortAddedAsc:
+		return lucide.ArrowUpNarrowWide()
+	default:
+		return lucide.Clock()
+	}
+}
+
+func (s *appState) renderDrawerSortMenu(cx *core.Scope) core.Node {
+	return ui.Menu{
+		TestID:    "drawer-sort-menu",
+		Placement: core.PlaceBottom,
+		Align:     core.AlignEnd,
+		LabelFunc: func() string {
+			return "排序方式：" + sortModeFullLabel(s.currentDrawerSort())
+		},
+		Trigger: ui.Button{
+			Variant: ui.ButtonGhost,
+			Style:   core.Style{CornerRadius: 99, FlexShrink: core.NoShrink},
+		},
+		Face: core.View{
+			Style: core.Style{
+				Direction:    core.Row,
+				AlignItems:   core.AlignCenter,
+				Gap:          4,
+				Padding:      core.Symmetric(4, 9),
+				CornerRadius: 99,
+				BorderWidth:  1,
+			},
+			StyleFunc: func() core.Style {
+				tk := tokensOf(cx)
+				return core.Style{
+					Background:  tk.SubtleFill,
+					BorderColor: tk.CardBorder,
+					GroupStyle: &core.GroupStyle{
+						Name:     "button",
+						Hover:    &core.Style{Background: tk.SelectedFill, BorderColor: tk.GoldRim},
+						Expanded: &core.Style{Background: tk.SelectedFill, BorderColor: tk.GoldRim},
+					},
+				}
+			},
+			Children: []core.Node{
+				core.Dynamic(func(cx *core.Scope) core.Node {
+					return core.Icon{
+						SVG:       sortModeSVG(s.currentDrawerSort()),
+						Style:     core.Style{Width: core.Pt(11), Height: core.Pt(11)},
+						StyleFunc: func() core.Style { return core.Style{Color: tokensOf(cx).GoldText} },
+					}
+				}),
+				core.Text{
+					ContentFunc: func() string { return sortModeCompactLabel(s.currentDrawerSort()) },
+					MaxLines:    1,
+					Style:       core.Style{FontSize: 11, FontWeight: ui.Semibold},
+					StyleFunc:   func() core.Style { return core.Style{Color: tokensOf(cx).TextPrimary} },
+				},
+				core.Icon{
+					SVG:       lucide.ChevronDown(),
+					Style:     core.Style{Width: core.Pt(10), Height: core.Pt(10)},
+					StyleFunc: func() core.Style { return core.Style{Color: tokensOf(cx).TextMuted} },
+				},
+			},
+		},
+		Children: sortMenuItems("drawer-sort", s.currentDrawerSort, s.setDrawerSort),
+	}
+}
+
+func sortMenuItems(prefix string, get func() library.SortMode, set func(library.SortMode)) []core.Node {
+	return []core.Node{
+		ui.MenuItem{
+			TestID:   prefix + "-lru",
+			Text:     "常用优先 (LRU)",
+			Icon:     lucide.Clock,
+			Checked:  func() bool { return get() == library.SortLRU },
+			OnSelect: func() { set(library.SortLRU) },
+		},
+		ui.MenuItem{
+			TestID:   prefix + "-added-desc",
+			Text:     "最新加入 (时间逆序)",
+			Icon:     lucide.ArrowDownWideNarrow,
+			Checked:  func() bool { return get() == library.SortAddedDesc },
+			OnSelect: func() { set(library.SortAddedDesc) },
+		},
+		ui.MenuItem{
+			TestID:   prefix + "-added-asc",
+			Text:     "最早加入 (时间正序)",
+			Icon:     lucide.ArrowUpNarrowWide,
+			Checked:  func() bool { return get() == library.SortAddedAsc },
+			OnSelect: func() { set(library.SortAddedAsc) },
 		},
 	}
 }

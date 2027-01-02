@@ -77,3 +77,12 @@ func TestShellWindowClassFilter(t *testing.T) {
 		}
 	}
 }
+
+func TestActivateWindowRejectsZeroAndInvalidHandles(t *testing.T) {
+	if ActivateWindow(0) {
+		t.Fatal("expected ActivateWindow(0) to return false")
+	}
+	if ActivateWindow(0xDEADBEEF) {
+		t.Fatal("expected ActivateWindow on non-existent HWND to return false")
+	}
+}

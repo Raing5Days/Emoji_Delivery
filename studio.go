@@ -4,9 +4,11 @@ import (
 	"fmt"
 	"runtime/debug"
 	"strings"
+	"time"
 
 	"emojidelivery/pkg/compress"
 	"emojidelivery/pkg/library"
+	"emojidelivery/pkg/winpaste"
 
 	"github.com/nsgo-dev/nsgo/base"
 	"github.com/nsgo-dev/nsgo/core"
@@ -35,6 +37,19 @@ func (s *appState) renderStudio(cx *core.Scope) core.Node {
 	cx.Effect(func() {
 		if desktop.Minimized(cx) {
 			go debug.FreeOSMemory()
+		}
+	})
+
+	// When Studio is freshly opened from a NoActivate floating panel, raise & focus its Win32 HWND as soon as created.
+	cx.Effect(func() {
+		h, ok := desktop.NativeWindow(cx)
+		if ok && h.Kind == desktop.NativeHandleWin32 && h.Handle != 0 && s.pendingRaiseStudio && winpaste.Supported() {
+			s.pendingRaiseStudio = false
+			hwnd := h.Handle
+			go func() {
+				time.Sleep(25 * time.Millisecond)
+				winpaste.ActivateWindow(hwnd)
+			}()
 		}
 	})
 
@@ -215,22 +230,7 @@ func (s *appState) renderStudioCommandDeck(cx *core.Scope) core.Node {
 						},
 						PopupStyle: core.Style{MinWidth: core.Pt(156)},
 					},
-					ui.Button{
-						TestID:  "im-import-btn",
-						Text:    "QQ/微信",
-						Icon:    lucide.FolderOpen,
-						Variant: ui.ButtonSecondary,
-						OnPress: s.openIMImportDialog,
-					},
-					ui.Button{
-						TestID:    "studio-import-btn",
-						Text:      "导入表情",
-						Icon:      lucide.Plus,
-						Variant:   ui.ButtonPrimary,
-						Busy:      s.busy.Get,
-						BusyLabel: "压制中",
-						OnPress:   func() { s.pickAndImportFiles(cx) },
-					},
+					s.renderStudioImportMenu(cx),
 					ui.IconButton{
 						TestID: "theme-mode-btn",
 						Icon:   themeIcon,
@@ -272,6 +272,98 @@ func (s *appState) renderStudioCommandDeck(cx *core.Scope) core.Node {
 						Height:     core.Pct(100),
 						FlexShrink: core.NoShrink,
 					}
+				},
+			},
+		},
+	}
+}
+
+// renderStudioImportMenu consolidates local file picking and QQ/WeChat migration into one gilded primary dropdown button.
+func (s *appState) renderStudioImportMenu(cx *core.Scope) core.Node {
+	return core.View{
+		Desktop: core.DesktopViewProps{WindowDrag: core.WindowDragOff},
+		Style:   core.Style{AlignSelf: core.AlignCenter, FlexShrink: core.NoShrink},
+		Children: []core.Node{
+			ui.Menu{
+				TestID:    "studio-import-btn",
+				Label:     "导入表情",
+				Placement: core.PlaceBottom,
+				Align:     core.AlignEnd,
+				Trigger: ui.Button{
+					Variant: ui.ButtonPrimary,
+					Style:   core.Style{Height: core.Pt(ui.ButtonHeight)},
+				},
+				Face: core.View{
+					Style: core.Style{
+						Height:         core.Pt(ui.ButtonHeight),
+						Padding:        core.Symmetric(0, 10),
+						CornerRadius:   8,
+						Direction:      core.Row,
+						AlignItems:     core.AlignCenter,
+						JustifyContent: core.JustifyCenter,
+						Gap:            5,
+					},
+					StyleFunc: func() core.Style {
+						tk := tokensOf(cx)
+						return core.Style{
+							Background: tk.GoldPrimary,
+							GroupStyle: &core.GroupStyle{
+								Name:     "button",
+								Hover:    &core.Style{Background: tk.GoldHover},
+								Active:   &core.Style{Background: tk.GoldPressed},
+								Expanded: &core.Style{Background: tk.GoldHover},
+							},
+						}
+					},
+					Children: []core.Node{
+						core.Dynamic(func(cx *core.Scope) core.Node {
+							if s.busy != nil && s.busy.Get() {
+								return core.Group{
+									ui.Spinner{Size: 13},
+									core.Text{
+										Content:   "压制中",
+										MaxLines:  1,
+										Style:     core.Style{FontSize: 13, FontWeight: ui.Medium},
+										StyleFunc: func() core.Style { return core.Style{Color: tokensOf(cx).OnGoldFill} },
+									},
+								}
+							}
+							return core.Group{
+								core.Icon{
+									SVG:       lucide.Plus(),
+									Style:     core.Style{Width: core.Pt(14), Height: core.Pt(14)},
+									StyleFunc: func() core.Style { return core.Style{Color: tokensOf(cx).OnGoldFill} },
+								},
+								core.Text{
+									Content:   "导入表情",
+									MaxLines:  1,
+									Style:     core.Style{FontSize: 13, FontWeight: ui.Medium},
+									StyleFunc: func() core.Style { return core.Style{Color: tokensOf(cx).OnGoldFill} },
+								},
+								core.Icon{
+									SVG:       lucide.ChevronDown(),
+									Style:     core.Style{Width: core.Pt(12), Height: core.Pt(12), Opacity: core.Alpha(0.76)},
+									StyleFunc: func() core.Style { return core.Style{Color: tokensOf(cx).OnGoldFill} },
+								},
+							}
+						}),
+					},
+				},
+				Children: []core.Node{
+					ui.MenuItem{
+						TestID:   "studio-import-local-item",
+						Text:     "选择本地图片 / GIF...",
+						Icon:     lucide.FilePlus,
+						Disabled: func() bool { return s.busy != nil && s.busy.Get() },
+						OnSelect: func() { s.pickAndImportFiles(cx) },
+					},
+					ui.MenuItem{
+						TestID:   "im-import-btn",
+						Text:     "从 QQ / 微信导入...",
+						Icon:     lucide.FolderOpen,
+						Disabled: func() bool { return s.busy != nil && s.busy.Get() },
+						OnSelect: s.openIMImportDialog,
+					},
 				},
 			},
 		},
@@ -769,7 +861,7 @@ func (s *appState) sidebarCategoryRow(cx *core.Scope, id, label string, icon fun
 
 func (s *appState) renderStudioGallery(cx *core.Scope) core.Node {
 	filteredMemo := core.NewMemoFunc(cx, func() []library.Sticker {
-		return library.Filter(s.items.Get(), s.activeCat.Get(), s.searchQuery.Get())
+		return library.FilterSorted(s.items.Get(), s.activeCat.Get(), s.searchQuery.Get(), s.currentStudioSort())
 	}, func(_, _ []library.Sticker) bool { return false })
 	galleryCols := core.NewSignal(cx, 4)
 
@@ -783,14 +875,15 @@ func (s *appState) renderStudioGallery(cx *core.Scope) core.Node {
 			}
 		},
 		Children: []core.Node{
-			// Quiet pinned header: Group Name + Count left, Contextual actions right
+			// Quiet pinned header: Group Name + Count left, Sort & Contextual actions right
 			core.Dynamic(func(cx *core.Scope) core.Node {
 				curCat := s.activeCat.Get()
 				filtered := filteredMemo.Get()
 				catTitle := categoryDisplayName(curCat)
 				_, hasSel := s.selectedSticker()
 
-				actions := make([]core.Node, 0, 2)
+				actions := make([]core.Node, 0, 3)
+				actions = append(actions, s.renderStudioSortMenu(cx))
 				if !library.IsVirtualCategory(curCat) {
 					actions = append(actions, ui.Button{
 						TestID:  "gallery-del-cat-btn",
@@ -943,6 +1036,66 @@ func (s *appState) renderStudioGallery(cx *core.Scope) core.Node {
 				},
 			},
 		},
+	}
+}
+
+func (s *appState) renderStudioSortMenu(cx *core.Scope) core.Node {
+	return ui.Menu{
+		TestID:    "studio-sort-menu",
+		Placement: core.PlaceBottom,
+		Align:     core.AlignEnd,
+		LabelFunc: func() string {
+			return "排序方式：" + sortModeFullLabel(s.currentStudioSort())
+		},
+		Trigger: ui.Button{
+			Variant: ui.ButtonGhost,
+			Size:    ui.SizeSmall,
+			Style:   core.Style{CornerRadius: 8},
+		},
+		Face: core.View{
+			Style: core.Style{
+				Height:       core.Pt(24),
+				Padding:      core.Symmetric(0, 9),
+				CornerRadius: 8,
+				BorderWidth:  1,
+				Direction:    core.Row,
+				AlignItems:   core.AlignCenter,
+				Gap:          5,
+			},
+			StyleFunc: func() core.Style {
+				tk := tokensOf(cx)
+				return core.Style{
+					Background:  tk.SubtleFill,
+					BorderColor: tk.CardBorder,
+					GroupStyle: &core.GroupStyle{
+						Name:     "button",
+						Hover:    &core.Style{Background: tk.SelectedFill, BorderColor: tk.GoldRim},
+						Expanded: &core.Style{Background: tk.SelectedFill, BorderColor: tk.GoldRim},
+					},
+				}
+			},
+			Children: []core.Node{
+				core.Dynamic(func(cx *core.Scope) core.Node {
+					return core.Icon{
+						SVG:       sortModeSVG(s.currentStudioSort()),
+						Style:     core.Style{Width: core.Pt(12), Height: core.Pt(12)},
+						StyleFunc: func() core.Style { return core.Style{Color: tokensOf(cx).GoldText} },
+					}
+				}),
+				core.Text{
+					ContentFunc: func() string { return sortModeFullLabel(s.currentStudioSort()) },
+					MaxLines:    1,
+					Style:       core.Style{FontSize: 11.5, FontWeight: ui.Medium},
+					StyleFunc:   func() core.Style { return core.Style{Color: tokensOf(cx).TextPrimary} },
+				},
+				core.Icon{
+					SVG:       lucide.ChevronDown(),
+					Style:     core.Style{Width: core.Pt(11), Height: core.Pt(11)},
+					StyleFunc: func() core.Style { return core.Style{Color: tokensOf(cx).TextMuted} },
+				},
+			},
+		},
+		Children: sortMenuItems("studio-sort", s.currentStudioSort, s.setStudioSort),
 	}
 }
 

@@ -25,6 +25,10 @@ var (
 	procGetForegroundWindow     = user32.NewProc("GetForegroundWindow")
 	procSetForegroundWindow     = user32.NewProc("SetForegroundWindow")
 	procBringWindowToTop        = user32.NewProc("BringWindowToTop")
+	procShowWindow              = user32.NewProc("ShowWindow")
+	procSetWindowPos            = user32.NewProc("SetWindowPos")
+	procSetActiveWindow         = user32.NewProc("SetActiveWindow")
+	procSwitchToThisWindow      = user32.NewProc("SwitchToThisWindow")
 	procIsWindow                = user32.NewProc("IsWindow")
 	procIsWindowVisible         = user32.NewProc("IsWindowVisible")
 	procIsIconic                = user32.NewProc("IsIconic")
@@ -57,6 +61,13 @@ const (
 
 	gwHwndNext = 2
 
+	swShow    = 5
+	swRestore = 9
+
+	swpNoSize     = 0x0001
+	swpNoMove     = 0x0002
+	swpShowWindow = 0x0040
+
 	gwlExStyle     = ^uintptr(19) // -20 (GWL_EXSTYLE)
 	wsExToolWindow = 0x00000080
 	wsExNoActivate = 0x08000000
@@ -64,7 +75,11 @@ const (
 	dwmwaCloaked = 14
 )
 
-var selfPID = uint32(os.Getpid())
+var (
+	selfPID       = uint32(os.Getpid())
+	hwndTopMost   = ^uintptr(0) // (HWND)-1
+	hwndNoTopMost = ^uintptr(1) // (HWND)-2
+)
 
 // Supported reports whether synthetic Ctrl+V auto-paste into the foreground chat window is available.
 func Supported() bool { return true }
@@ -252,6 +267,78 @@ func restoreForeground(target uintptr) bool {
 	}
 	nowFg, _, _ := procGetForegroundWindow.Call()
 	return isValidPasteTarget(nowFg)
+}
+
+// ActivateWindow reliably unminimizes, raises above all normal windows, and focuses an owned HWND
+// even when triggered from a WS_EX_NOACTIVATE floating panel while another app holds foreground lock.
+func ActivateWindow(hwnd uintptr) bool {
+	if hwnd == 0 {
+		return false
+	}
+	if ok, _, _ := procIsWindow.Call(hwnd); ok == 0 {
+		return false
+	}
+
+	curTID, _, _ := procGetCurrentThreadID.Call()
+	winTID, _, _ := procGetWindowThreadProcID.Call(hwnd, 0)
+	fg, _, _ := procGetForegroundWindow.Call()
+	var fgTID uintptr
+	if fg != 0 && fg != hwnd {
+		fgTID, _, _ = procGetWindowThreadProcID.Call(fg, 0)
+	}
+
+	attachedCurFg := false
+	if fgTID != 0 && curTID != 0 && fgTID != curTID {
+		if ok, _, _ := procAttachThreadInput.Call(curTID, fgTID, 1); ok != 0 {
+			attachedCurFg = true
+		}
+	}
+	attachedWinFg := false
+	if fgTID != 0 && winTID != 0 && fgTID != winTID && winTID != curTID {
+		if ok, _, _ := procAttachThreadInput.Call(winTID, fgTID, 1); ok != 0 {
+			attachedWinFg = true
+		}
+	}
+	attachedCurWin := false
+	if winTID != 0 && curTID != 0 && winTID != curTID && winTID != fgTID {
+		if ok, _, _ := procAttachThreadInput.Call(curTID, winTID, 1); ok != 0 {
+			attachedCurWin = true
+		}
+	}
+	defer func() {
+		if attachedCurWin {
+			procAttachThreadInput.Call(curTID, winTID, 0)
+		}
+		if attachedWinFg {
+			procAttachThreadInput.Call(winTID, fgTID, 0)
+		}
+		if attachedCurFg {
+			procAttachThreadInput.Call(curTID, fgTID, 0)
+		}
+	}()
+
+	if iconic, _, _ := procIsIconic.Call(hwnd); iconic != 0 {
+		procShowWindow.Call(hwnd, swRestore)
+	} else {
+		procShowWindow.Call(hwnd, swShow)
+	}
+
+	// Topmost -> NoTopmost promotion guarantees top Z-order above external windows even under ForegroundLock.
+	flags := uintptr(swpNoMove | swpNoSize | swpShowWindow)
+	procSetWindowPos.Call(hwnd, hwndTopMost, 0, 0, 0, 0, flags)
+	procSetWindowPos.Call(hwnd, hwndNoTopMost, 0, 0, 0, 0, flags)
+
+	procBringWindowToTop.Call(hwnd)
+	procSetForegroundWindow.Call(hwnd)
+	procSetActiveWindow.Call(hwnd)
+
+	if nowFg, _, _ := procGetForegroundWindow.Call(); nowFg != hwnd {
+		if procSwitchToThisWindow.Find() == nil {
+			procSwitchToThisWindow.Call(hwnd, 1)
+		}
+	}
+	nowFg, _, _ := procGetForegroundWindow.Call()
+	return nowFg == hwnd
 }
 
 func isValidPasteTarget(hwnd uintptr) bool {

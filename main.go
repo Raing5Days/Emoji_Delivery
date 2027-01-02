@@ -63,6 +63,8 @@ type appState struct {
 	keepOrigStored         *core.Persisted[bool]
 	sidebarCollapsedStored *core.Persisted[bool]
 	closeToTaskbarStored   *core.Persisted[bool]
+	studioSortStored       *core.Persisted[string]
+	drawerSortStored       *core.Persisted[string]
 	customMaxEdgeStore     *core.Persisted[int]
 	customMaxFPSStore      *core.Persisted[int]
 	customColorsStore      *core.Persisted[int]
@@ -75,6 +77,8 @@ type appState struct {
 	categories           *core.Signal[[]string]
 	activeCat            *core.Signal[string]
 	drawerCat            *core.Signal[string]
+	studioSort           *core.Signal[library.SortMode]
+	drawerSort           *core.Signal[library.SortMode]
 	searchQuery          *core.Signal[string]
 	selectedID           *core.Signal[string]
 	sidebarCollapsed     *core.Signal[bool]
@@ -122,11 +126,12 @@ type appState struct {
 	metaTags     *core.Signal[string]
 
 	// Managed desktop surfaces & native handles
-	drawerPanel     *desktop.Window
-	studioWindow    *desktop.Window
-	tray            *desktop.Tray
-	stopHotKey      func()
-	lastPasteTarget uintptr
+	drawerPanel        *desktop.Window
+	studioWindow       *desktop.Window
+	tray               *desktop.Tray
+	stopHotKey         func()
+	lastPasteTarget    uintptr
+	pendingRaiseStudio bool
 }
 
 func App(app *core.Scope) {
@@ -150,6 +155,8 @@ func App(app *core.Scope) {
 	keepOrigStored := core.NewPersisted(app, "compress.keep_original", true, core.PersistOptions{})
 	sidebarCollapsedStored := core.NewPersisted(app, "ui.sidebar_collapsed", false, core.PersistOptions{})
 	closeToTaskbarStored := core.NewPersisted(app, "ui.close_to_taskbar", true, core.PersistOptions{})
+	studioSortStored := core.NewPersisted(app, "ui.studio_sort", string(library.SortLRU), core.PersistOptions{})
+	drawerSortStored := core.NewPersisted(app, "ui.drawer_sort", string(library.SortLRU), core.PersistOptions{})
 	customMaxEdgeStore := core.NewPersisted(app, "compress.max_edge", 300, core.PersistOptions{})
 	customMaxFPSStore := core.NewPersisted(app, "compress.max_fps", 15, core.PersistOptions{})
 	customColorsStore := core.NewPersisted(app, "compress.max_colors", 128, core.PersistOptions{})
@@ -195,6 +202,8 @@ func App(app *core.Scope) {
 		keepOrigStored:         keepOrigStored,
 		sidebarCollapsedStored: sidebarCollapsedStored,
 		closeToTaskbarStored:   closeToTaskbarStored,
+		studioSortStored:       studioSortStored,
+		drawerSortStored:       drawerSortStored,
 		customMaxEdgeStore:     customMaxEdgeStore,
 		customMaxFPSStore:      customMaxFPSStore,
 		customColorsStore:      customColorsStore,
@@ -206,6 +215,8 @@ func App(app *core.Scope) {
 		categories:           core.NewSignalFunc(app, initialCats, func(_, _ []string) bool { return false }),
 		activeCat:            core.NewSignal(app, library.CategoryAll),
 		drawerCat:            core.NewSignal(app, library.CategoryAll),
+		studioSort:           core.NewSignal(app, library.NormalizeSortMode(library.SortMode(studioSortStored.GetUntracked()))),
+		drawerSort:           core.NewSignal(app, library.NormalizeSortMode(library.SortMode(drawerSortStored.GetUntracked()))),
 		searchQuery:          core.NewSignal(app, ""),
 		selectedID:           core.NewSignal(app, firstID),
 		sidebarCollapsed:     core.NewSignal(app, sidebarCollapsedStored.GetUntracked()),
@@ -481,11 +492,19 @@ func (s *appState) setCloseToTaskbar(on bool) {
 }
 
 func (s *appState) openStudio() {
+	// Always dismiss the topmost floating mini-drawer when escalating to the full Studio window
+	// so the two surfaces never overlap or compete visually.
+	if (s.drawerPanel != nil && s.drawerPanel.Visible()) || (s.drawerVisible != nil && s.drawerVisible.GetUntracked()) {
+		s.hideDrawer()
+	}
+	s.pendingRaiseStudio = true
+
 	if s.studioWindow != nil && !s.studioWindow.Closed() {
 		if s.studioWindow.Scope() != nil {
 			desktop.OrderFront(s.studioWindow.Scope())
 		}
 		s.studioWindow.Focus()
+		s.raiseStudioToForeground()
 		return
 	}
 	s.studioWindow = desktop.OpenWindow(s.app, desktop.WindowOptions{
@@ -508,7 +527,35 @@ func (s *appState) openStudio() {
 				desktop.MinimizeWindow(s.studioWindow.Scope())
 			}
 		})
+		s.raiseStudioToForeground()
 	}
+}
+
+// raiseStudioToForeground bypasses Windows ForegroundLock when Studio is summoned from a NoActivate floating panel.
+func (s *appState) raiseStudioToForeground() {
+	if !winpaste.Supported() || s.studioWindow == nil || s.studioWindow.Closed() {
+		return
+	}
+	var (
+		h  desktop.NativeHandle
+		ok bool
+	)
+	if s.app != nil {
+		s.app.Untrack(func() {
+			h, ok = s.studioWindow.NativeHandle()
+		})
+	} else {
+		h, ok = s.studioWindow.NativeHandle()
+	}
+	if !ok || h.Kind != desktop.NativeHandleWin32 || h.Handle == 0 {
+		return
+	}
+	s.pendingRaiseStudio = false
+	hwnd := h.Handle
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		winpaste.ActivateWindow(hwnd)
+	}()
 }
 
 func (s *appState) trayMenu() []desktop.MenuItem {
@@ -609,9 +656,50 @@ func (s *appState) setClipMode(mode ClipboardMode) {
 	_ = s.clipModeStored.Set(string(mode))
 }
 
+func (s *appState) currentStudioSort() library.SortMode {
+	if s.studioSort != nil {
+		return library.NormalizeSortMode(s.studioSort.Get())
+	}
+	return library.SortLRU
+}
+
+func (s *appState) currentStudioSortUntracked() library.SortMode {
+	if s.studioSort != nil {
+		return library.NormalizeSortMode(s.studioSort.GetUntracked())
+	}
+	return library.SortLRU
+}
+
+func (s *appState) setStudioSort(mode library.SortMode) {
+	mode = library.NormalizeSortMode(mode)
+	if s.studioSort != nil {
+		s.studioSort.Set(mode)
+	}
+	if s.studioSortStored != nil {
+		_ = s.studioSortStored.Set(string(mode))
+	}
+}
+
+func (s *appState) currentDrawerSort() library.SortMode {
+	if s.drawerSort != nil {
+		return library.NormalizeSortMode(s.drawerSort.Get())
+	}
+	return library.SortLRU
+}
+
+func (s *appState) setDrawerSort(mode library.SortMode) {
+	mode = library.NormalizeSortMode(mode)
+	if s.drawerSort != nil {
+		s.drawerSort.Set(mode)
+	}
+	if s.drawerSortStored != nil {
+		_ = s.drawerSortStored.Set(string(mode))
+	}
+}
+
 func (s *appState) switchCategory(cat string) {
 	s.activeCat.Set(cat)
-	visible := library.Filter(s.items.GetUntracked(), cat, s.searchQuery.GetUntracked())
+	visible := library.FilterSorted(s.items.GetUntracked(), cat, s.searchQuery.GetUntracked(), s.currentStudioSortUntracked())
 	curID := s.selectedID.GetUntracked()
 	for _, it := range visible {
 		if it.ID == curID {
@@ -669,7 +757,7 @@ func (s *appState) refreshFromStore() {
 		}
 	}
 
-	visible := library.Filter(items, curCat, s.searchQuery.GetUntracked())
+	visible := library.FilterSorted(items, curCat, s.searchQuery.GetUntracked(), s.currentStudioSortUntracked())
 	if len(visible) > 0 {
 		s.selectSticker(visible[0], false)
 	} else if len(items) > 0 {
@@ -843,11 +931,9 @@ func (s *appState) deliverSticker(cx *core.Scope, it library.Sticker, fromDrawer
 			}
 			return
 		}
-		// O(1) in-memory record with coalesced disk persistence; only refresh lists if Recent view is active.
+		// O(1) in-memory record with coalesced disk persistence; refresh snapshot so LRU order updates live.
 		s.store.RecordUse(it.ID)
-		if s.activeCat.GetUntracked() == library.CategoryRecent || (s.drawerCat != nil && s.drawerCat.GetUntracked() == library.CategoryRecent) {
-			s.refreshFromStore()
-		}
+		s.refreshFromStore()
 
 		if hideAfter {
 			s.hideDrawer()

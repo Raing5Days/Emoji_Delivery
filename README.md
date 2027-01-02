@@ -17,11 +17,11 @@
 
 ## 下载使用
 
-前往 [Releases](https://github.com/Raing5Days/Emoji_Delivery/releases) 下载最新版本（如 `v0.4.2`）：
+前往 [Releases](https://github.com/Raing5Days/Emoji_Delivery/releases) 下载最新版本（如 `v0.4.3`）：
 
-1. 解压 `Emoji-Delivery-0.4.2-windows-x64.zip`（或直接运行便携版 `.exe`）。
-2. 在任意聊天窗口按 `Alt + E` 呼出悬浮抽屉，单击表情即可自动粘贴发送。
-3. 可通过顶部「QQ/微信」按钮一键扫描导入已有表情，或直接将图片 / GIF 拖入窗口自动压缩入库。
+1. 解压 `Emoji-Delivery-0.4.3-windows-x64.zip`（或直接运行便携版 `.exe`）。
+2. 在任意聊天窗口按 `Alt + E` 呼出悬浮抽屉，支持按 **常用优先 (LRU)**、**最新加入（时间逆序）**、**最早加入（时间正序）** 排序，单击表情即可自动粘贴发送。
+3. 日常直接将图片 / GIF 拖入窗口即可自动压缩入库；低频批量导入可通过顶部「+ 导入表情 ▾」二级菜单选择本地文件或一键从 QQ / 微信扫描导入。
 
 ## 从源码构建
 

@@ -1,6 +1,7 @@
 package library
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,7 +12,6 @@ import (
 	"runtime"
 	"runtime/debug"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +26,36 @@ const (
 	CategoryFav    = "__fav__"
 	CategoryGIF    = "__gif__"
 )
+
+// SortMode controls how filtered stickers are ordered in Studio and Floating Drawer.
+type SortMode string
+
+const (
+	SortLRU       SortMode = "lru"        // Most recently used first (LRU), falling back to newest added
+	SortAddedDesc SortMode = "added_desc" // Added time descending (newest first)
+	SortAddedAsc  SortMode = "added_asc"  // Added time ascending (oldest first)
+)
+
+// NormalizeSortMode returns a valid SortMode, defaulting to SortLRU.
+func NormalizeSortMode(m SortMode) SortMode {
+	switch m {
+	case SortLRU, SortAddedDesc, SortAddedAsc:
+		return m
+	default:
+		return SortLRU
+	}
+}
+
+// normEpochMillis normalizes legacy Unix-second timestamps and millisecond timestamps onto one scale.
+func normEpochMillis(ts int64) int64 {
+	if ts <= 0 {
+		return 0
+	}
+	if ts < 100_000_000_000 {
+		return ts * 1000
+	}
+	return ts
+}
 
 // IsVirtualCategory reports whether cat is a built-in smart filter rather than a deletable user group.
 func IsVirtualCategory(cat string) bool {
@@ -177,8 +207,18 @@ type Store struct {
 	indexPath   string
 	data        indexData
 	idIndex     map[string]int // O(1) sticker ID -> index in data.Items
+	lastStampMS int64          // Monotonic millisecond watermark for deterministic LRU & AddedAt order
 	saveDirty   bool
 	saveTimer   *time.Timer
+}
+
+func (s *Store) nextStampMSLocked() int64 {
+	now := time.Now().UnixMilli()
+	if now <= s.lastStampMS {
+		now = s.lastStampMS + 1
+	}
+	s.lastStampMS = now
+	return now
 }
 
 // Open opens or initializes a sticker Store under rootDir.
@@ -210,6 +250,12 @@ func Open(rootDir string, defaultOpts compress.Options) (*Store, error) {
 	}
 	for i := range s.data.Items {
 		s.hydratePaths(&s.data.Items[i])
+		if a := normEpochMillis(s.data.Items[i].AddedAt); a > s.lastStampMS {
+			s.lastStampMS = a
+		}
+		if u := normEpochMillis(s.data.Items[i].LastUsedAt); u > s.lastStampMS {
+			s.lastStampMS = u
+		}
 	}
 	s.rebuildIndexLocked()
 	if !loadedFromDisk && !s.data.SeededDemo && len(s.data.Items) == 0 {
@@ -499,10 +545,15 @@ func (s *Store) ImportBatch(entries []BatchEntry, opts compress.Options, keepOri
 // ImportStream pulls entries from produce through a bounded parallel worker pool, keeping peak RAM
 // small while saturating CPU cores and persisting index.json exactly once at the end.
 func (s *Store) ImportStream(opts compress.Options, keepOriginal, skipExisting bool, produce func(emit func(BatchEntry))) BatchResult {
+	type indexedJob struct {
+		seq   int
+		entry BatchEntry
+	}
 	workers := min(max(runtime.GOMAXPROCS(0), 2), 8)
-	jobs := make(chan BatchEntry, workers*2)
+	jobs := make(chan indexedJob, workers*2)
 
 	type prepared struct {
+		seq        int
 		id         string
 		it         Sticker
 		oldPath    string
@@ -534,7 +585,8 @@ func (s *Store) ImportStream(opts compress.Options, keepOriginal, skipExisting b
 	for w := 0; w < workers; w++ {
 		go func() {
 			defer wg.Done()
-			for job := range jobs {
+			for item := range jobs {
+				job := item.entry
 				if len(job.Raw) == 0 {
 					continue
 				}
@@ -636,6 +688,7 @@ func (s *Store) ImportStream(opts compress.Options, keepOriginal, skipExisting b
 
 				resMu.Lock()
 				preparedOk = append(preparedOk, prepared{
+					seq:        item.seq,
 					id:         id,
 					it:         it,
 					isUpdate:   existed,
@@ -646,8 +699,10 @@ func (s *Store) ImportStream(opts compress.Options, keepOriginal, skipExisting b
 		}()
 	}
 
+	nextSeq := 0
 	produce(func(e BatchEntry) {
-		jobs <- e
+		jobs <- indexedJob{seq: nextSeq, entry: e}
+		nextSeq++
 	})
 	close(jobs)
 	wg.Wait()
@@ -655,6 +710,9 @@ func (s *Store) ImportStream(opts compress.Options, keepOriginal, skipExisting b
 	if len(preparedOk) == 0 {
 		return out
 	}
+	slices.SortFunc(preparedOk, func(a, b prepared) int {
+		return cmp.Compare(a.seq, b.seq)
+	})
 
 	// Single locked commit + single compact index.json write!
 	s.mu.Lock()
@@ -673,12 +731,16 @@ func (s *Store) ImportStream(opts compress.Options, keepOriginal, skipExisting b
 			it.UseCount = old.UseCount
 			it.AddedAt = old.AddedAt
 			it.LastUsedAt = old.LastUsedAt
+			it.UpdatedAt = s.nextStampMSLocked()
 			if len(it.Tags) == 0 {
 				it.Tags = old.Tags
 				it.searchBlob = buildSearchBlob(&it)
 			}
 			s.data.Items[idx] = it
 		} else {
+			stamp := s.nextStampMSLocked()
+			it.AddedAt = stamp
+			it.UpdatedAt = stamp
 			newItems = append(newItems, it)
 		}
 		out.Imported++
@@ -687,7 +749,8 @@ func (s *Store) ImportStream(opts compress.Options, keepOriginal, skipExisting b
 		out.LastCat = it.Category
 	}
 	if len(newItems) > 0 {
-		// Prepend new items in one O(N) allocation instead of N separate prepends.
+		// Reverse so newest emitted item sits at index 0, matching single-item prepend order.
+		slices.Reverse(newItems)
 		combined := make([]Sticker, len(newItems)+len(s.data.Items))
 		copy(combined, newItems)
 		copy(combined[len(newItems):], s.data.Items)
@@ -713,7 +776,7 @@ func (s *Store) importBytesLocked(raw []byte, title, category string, tags []str
 }
 
 func (s *Store) commitCompressedLocked(id string, raw []byte, res *compress.Result, title, category string, tags []string, preset compress.PresetID, keepOriginal bool) (Sticker, error) {
-	now := time.Now().Unix()
+	now := s.nextStampMSLocked()
 
 	if IsVirtualCategory(category) {
 		if len(s.data.Categories) > 0 {
@@ -973,7 +1036,7 @@ func (s *Store) RecordUse(id string) {
 		return
 	}
 	s.data.Items[idx].UseCount++
-	s.data.Items[idx].LastUsedAt = time.Now().Unix()
+	s.data.Items[idx].LastUsedAt = s.nextStampMSLocked()
 	s.scheduleSaveLocked()
 }
 
@@ -1132,66 +1195,119 @@ func CategoryCount(items []Sticker, categoryFilter string) int {
 	}
 }
 
-// Filter returns items matching categoryFilter and case-insensitive search query.
-func Filter(items []Sticker, categoryFilter, query string) []Sticker {
-	q := strings.ToLower(strings.TrimSpace(query))
-	if (categoryFilter == "" || categoryFilter == CategoryAll) && q == "" {
-		return items
-	}
-	out := make([]Sticker, 0, min(len(items), 64))
-	for i := range items {
-		it := &items[i]
-		switch categoryFilter {
-		case "", CategoryAll:
-		case CategoryRecent:
-			if it.UseCount == 0 && it.LastUsedAt == 0 {
-				continue
-			}
-		case CategoryFav:
-			if !it.Favorite {
-				continue
-			}
-		case CategoryGIF:
-			if !it.Animated {
-				continue
-			}
-		default:
-			if it.Category != categoryFilter {
-				continue
-			}
+func matchSticker(it *Sticker, categoryFilter, q string) bool {
+	switch categoryFilter {
+	case "", CategoryAll:
+	case CategoryRecent:
+		if it.UseCount == 0 && it.LastUsedAt == 0 {
+			return false
 		}
-		if q != "" {
-			if it.searchBlob != "" {
-				if !strings.Contains(it.searchBlob, q) {
-					continue
-				}
-			} else {
-				matched := strings.Contains(strings.ToLower(it.Title), q) ||
-					strings.Contains(strings.ToLower(it.Category), q) ||
-					strings.Contains(strings.ToLower(it.Format), q)
-				if !matched {
-					for _, tag := range it.Tags {
-						if strings.Contains(strings.ToLower(tag), q) {
-							matched = true
-							break
-						}
+	case CategoryFav:
+		if !it.Favorite {
+			return false
+		}
+	case CategoryGIF:
+		if !it.Animated {
+			return false
+		}
+	default:
+		if it.Category != categoryFilter {
+			return false
+		}
+	}
+	if q != "" {
+		if it.searchBlob != "" {
+			if !strings.Contains(it.searchBlob, q) {
+				return false
+			}
+		} else {
+			matched := strings.Contains(strings.ToLower(it.Title), q) ||
+				strings.Contains(strings.ToLower(it.Category), q) ||
+				strings.Contains(strings.ToLower(it.Format), q)
+			if !matched {
+				for _, tag := range it.Tags {
+					if strings.Contains(strings.ToLower(tag), q) {
+						matched = true
+						break
 					}
 				}
-				if !matched {
-					continue
-				}
+			}
+			if !matched {
+				return false
 			}
 		}
-		out = append(out, *it)
+	}
+	return true
+}
+
+// Filter returns items matching categoryFilter and case-insensitive search query.
+func Filter(items []Sticker, categoryFilter, query string) []Sticker {
+	if categoryFilter == CategoryRecent {
+		return FilterSorted(items, categoryFilter, query, SortLRU)
+	}
+	return FilterSorted(items, categoryFilter, query, SortAddedDesc)
+}
+
+// FilterSorted filters items by category and query, then orders them by SortLRU, SortAddedDesc, or SortAddedAsc
+// without mutating the backing items slice. SortAddedAsc is guaranteed to be the exact reverse of SortAddedDesc.
+func FilterSorted(items []Sticker, categoryFilter, query string, sortBy SortMode) []Sticker {
+	if len(items) == 0 {
+		return nil
+	}
+	sortBy = NormalizeSortMode(sortBy)
+	q := strings.ToLower(strings.TrimSpace(query))
+
+	idxs := make([]int, 0, min(len(items), 128))
+	for i := range items {
+		if matchSticker(&items[i], categoryFilter, q) {
+			idxs = append(idxs, i)
+		}
+	}
+	if len(idxs) == 0 {
+		return nil
 	}
 
-	if categoryFilter == CategoryRecent {
-		sort.SliceStable(out, func(i, j int) bool {
-			if out[i].LastUsedAt != out[j].LastUsedAt {
-				return out[i].LastUsedAt > out[j].LastUsedAt
+	slices.SortFunc(idxs, func(ia, ib int) int {
+		a := &items[ia]
+		b := &items[ib]
+		switch sortBy {
+		case SortAddedAsc:
+			if c := cmp.Compare(normEpochMillis(a.AddedAt), normEpochMillis(b.AddedAt)); c != 0 {
+				return c
 			}
-			return out[i].UseCount > out[j].UseCount
-		})
+			return cmp.Compare(ib, ia)
+		case SortAddedDesc:
+			if c := cmp.Compare(normEpochMillis(b.AddedAt), normEpochMillis(a.AddedAt)); c != 0 {
+				return c
+			}
+			return cmp.Compare(ia, ib)
+		default: // SortLRU
+			usedA := a.LastUsedAt > 0 || a.UseCount > 0
+			usedB := b.LastUsedAt > 0 || b.UseCount > 0
+			if usedA != usedB {
+				if usedA {
+					return -1
+				}
+				return 1
+			}
+			if usedA && usedB {
+				if c := cmp.Compare(normEpochMillis(b.LastUsedAt), normEpochMillis(a.LastUsedAt)); c != 0 {
+					return c
+				}
+				if c := cmp.Compare(b.UseCount, a.UseCount); c != 0 {
+					return c
+				}
+			}
+			if c := cmp.Compare(normEpochMillis(b.AddedAt), normEpochMillis(a.AddedAt)); c != 0 {
+				return c
+			}
+			return cmp.Compare(ia, ib)
+		}
+	})
+
+	out := make([]Sticker, len(idxs))
+	for k, idx := range idxs {
+		out[k] = items[idx]
 	}
 	return out
 }
